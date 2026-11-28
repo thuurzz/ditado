@@ -69,7 +69,7 @@ Checa microfone, pipewire, ydotoold, modelo, atalho/serviço. Precisa de tudo `O
 | `ditado hotkey [comb\|double-ctrl]` | atalho do GNOME ou serviço do duplo Ctrl |
 | `ditado double-ctrl [janela_ms]` | roda o listener (é o que o serviço executa) |
 
-## Medido nesta máquina (ROG, RTX 4070 + i7-12700H, 32 threads)
+## Medido nesta máquina (ROG, RTX 4070 + i9-13980HX, 32 threads)
 
 Áudio de 21,7 s, mesmo áudio e mesma referência para todos (só o modelo varia):
 
