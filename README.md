@@ -11,27 +11,37 @@ Transcreve sua fala em texto e cola no campo de texto ativo, 100% local (nenhum 
 - **100% local**: usa `faster-whisper` com modelo `medium` na GPU (RTX 4070) ou CPU
 - **GNOME/Wayland**: cola via `wl-copy` + `Ctrl+V` injetado por `/dev/uinput`
 - **Português do Brasil**: configurado para pt-BR com pontuação automática
+- **Ícone na barra superior**: AppIndicator com menu de contexto (iniciar/parar/config/sair)
 
 ## Instalação
+
+### Opção 1: Script install.sh (recomendado)
 
 ```bash
 # 1. Clone
 git clone https://github.com/thuurzz/ditado.git
 cd ditado
 
-# 2. Copie o script
-mkdir -p ~/.local/bin
-chmod +x bin/ditado bin/tapkeys
-cp bin/ditado ~/.local/bin/
-mkdir -p ~/.local/share/ditado
-cp bin/tapkeys ~/.local/share/ditado/
+# 2. Rode o instalador
+chmod +x install.sh
+./install.sh
+```
 
-# 3. Configuração
-mkdir -p ~/.config/ditado
-cp config/config.toml.example ~/.config/ditado/config.toml
+O `install.sh` vai:
+- Verificar se você está no Linux com Wayland
+- Instalar dependências do sistema (apt)
+- Criar um venv Python em `~/.local/share/ditado/venv`
+- Instalar `faster-whisper` e baixar o modelo
+- Compilar o `tapkeys` (injetor de teclas em C)
+- Copiar o binário `ditado` para `~/.local/bin/`
+- Criar a configuração em `~/.config/ditado/config.toml`
+- Instalar o serviço systemd de duplo Ctrl
+- Instalar o ícone na barra (tray) com autostart
 
-# 4. Instale as dependências Python no venv
-~/.local/bin/ditado doctor
+### Opção 2: Pacote .deb
+
+```bash
+sudo dpkg -i packaging/ditado_0.1.0_amd64.deb
 ```
 
 ## Configuração
@@ -54,6 +64,7 @@ append_space = true
 - **Duplo Ctrl** → ativa o ditado (aparece notificação "🎙 ditado ativo")
 - Fale o que quiser
 - **Ctrl simples** → para e cola o texto no campo ativo
+- Ícone na barra: clique para ver menu com estado, iniciar/parar, abrir configuração ou sair
 
 Ou via terminal:
 
@@ -63,15 +74,33 @@ ditado start     # inicia
 ditado stop      # para e cola
 ditado status    # verifica estado
 ditado doctor    # diagnostica instalação
+ditado double-ctrl  # listener de hotkey (duplo Ctrl)
 ```
 
-## Serviço systemd (opcional)
+## Serviço systemd (duplo Ctrl em background)
 
-Para rodar o listener de duplo Ctrl em background:
+O instalador já configura o serviço automaticamente. Para verificar:
 
 ```bash
-ditado hotkey double-ctrl
-systemctl --user enable --now ditado-double-ctrl
+systemctl --user status ditado-double-ctrl
+```
+
+Para reiniciar:
+```bash
+systemctl --user restart ditado-double-ctrl
+```
+
+## Ícone na barra superior (tray)
+
+O ícone aparece automaticamente após instalação (autostart no login).
+
+- **Microfone baixo** (🎤): ditado parado
+- **Microfone alto** (🎙): ditando
+- Menu: Iniciar/Parar | Abrir configuração | Sair
+
+Se o ícone não aparecer, rode manualmente:
+```bash
+python3 ~/.local/share/ditado/src/tray.py
 ```
 
 ## Dependências
@@ -80,13 +109,35 @@ systemctl --user enable --now ditado-double-ctrl
 - `wl-clipboard` (para colar no Wayland)
 - `pw-record` ou `parecord` (PipeWire)
 - `notify-send` (notificações)
+- `gir1.2-ayatanaappindicator3-0.1` (ícone na barra)
+- `gnome-text-editor` (ou outro editor de texto)
 - NVIDIA drivers + CUDA (opcional, para GPU)
 
 ## Arquitetura
 
 - `bin/ditado` — CLI principal (Python 3)
-- `bin/tapkeys` — binário C que injeta teclas via `/dev/uinput` (não precisa de `ydotool`)
-- `config/config.toml` — configurações do usuário
+- `src/tapkeys.c` → `bin/tapkeys` — binário C que injeta teclas via `/dev/uinput`
+- `src/tray.py` — ícone na barra superior (AyatanaAppIndicator3)
+- `config/config.toml.example` — configurações do usuário
+- `install.sh` — instalador automatizado
+- `packaging/deb/` — pacote Debian
+
+## Troubleshooting
+
+**Erro `GLib-GIO-ERROR ... antialiasing`**
+→ O pacote `gir1.2-ayatanaappindicator3-0.1` não está instalado. Rode:
+```bash
+sudo apt-get install -y gir1.2-ayatanaappindicator3-0.1
+```
+
+**Ícone some ou pisca**
+→ Pode ser cache `.pyc` antigo. Limpe:
+```bash
+rm -rf ~/.local/share/ditado/src/__pycache__
+```
+
+**CUDA out of memory**
+→ O modelo `medium` com CUDA float16 usa ~3,5 GB de VRAM. Se travar, mude para `device = "cpu"` e `compute_type = "int8"` no config.
 
 ## Licença
 
