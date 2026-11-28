@@ -59,7 +59,8 @@ DEPS=(
     wl-clipboard
     libnotify-bin
     pipewire
-    libappindicator3-1
+    python3-gi
+    gir1.2-appindicator3-0.1
 )
 
 MISSING=()
@@ -108,6 +109,19 @@ fi
 # Configuração exemplo
 if [[ -f "${SCRIPT_DIR}/config/config.toml.example" ]]; then
     [[ -f "${CONFIG_DIR}/config.toml" ]] || cp "${SCRIPT_DIR}/config/config.toml.example" "${CONFIG_DIR}/config.toml"
+fi
+
+# Tray icon
+if [[ -f "${SCRIPT_DIR}/src/tray.py" ]]; then
+    cp "${SCRIPT_DIR}/src/tray.py" "${SHARE_DIR}/src/tray.py"
+fi
+
+# Autostart desktop file
+AUTOSTART_DIR="${HOME}/.config/autostart"
+mkdir -p "${AUTOSTART_DIR}"
+if [[ -f "${SCRIPT_DIR}/packaging/deb/etc/xdg/autostart/ditado-tray.desktop" ]]; then
+    sed "s|/usr/share/ditado|${SHARE_DIR}|g" "${SCRIPT_DIR}/packaging/deb/etc/xdg/autostart/ditado-tray.desktop" > \
+        "${AUTOSTART_DIR}/ditado-tray.desktop"
 fi
 
 # ============================================================

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Ditado Tray
+Comment=Ícone do ditado por voz na barra superior
+Exec=python3 /usr/share/ditado/src/tray.py
+Type=Application
+Terminal=false
+Hidden=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true
