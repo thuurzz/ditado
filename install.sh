@@ -138,6 +138,11 @@ else
     python3 -m venv "${VENV_DIR}"
     "${VENV_DIR}/bin/pip" install --upgrade pip -q
     "${VENV_DIR}/bin/pip" install faster-whisper -q || die "Falha ao instalar faster-whisper"
+
+    # libs NVIDIA para CUDA 12 (faster-whisper precisa delas em runtime)
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        "${VENV_DIR}/bin/pip" install nvidia-cublas-cu12 nvidia-cudnn-cu12==9.\* -q || log_warn "Falha ao instalar libs NVIDIA (CUDA pode não funcionar)"
+    fi
 fi
 
 log_info "Python libs OK."
