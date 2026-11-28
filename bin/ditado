@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""ditado — ditado por voz estilo macOS no Ubuntu (GNOME/Wayland).
+
+Uso:
+    ditado toggle     # inicia a gravacao; chama de novo para parar e colar o texto
+    ditado start
+    ditado stop
+    ditado cancel
+    ditado status
+    ditado text ARQUIVO.wav   # transcreve um arquivo e imprime (nao cola)
+    ditado hotkey [COMBINACAO]  # instala/atualiza o atalho do GNOME (padrao <Control><Alt>d)
+
+Config: ~/.config/ditado/config.toml
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import wave
+
+HOME = pathlib.Path.home()
+STATE = HOME / ".cache" / "ditado"
+CONF_PATH = HOME / ".config" / "ditado" / "config.toml"
+
+# usa o venv do ditado (faster-whisper) mesmo quando chamado por /usr/bin/env python3
+_VENV_PY = HOME / ".local" / "share" / "ditado" / "venv" / "bin" / "python"
+if _VENV_PY.exists():
+    try:
+        if pathlib.Path(sys.prefix) != _VENV_PY.parent.parent:
+            os.execv(str(_VENV_PY), [str(_VENV_PY), os.path.abspath(__file__), *sys.argv[1:]])
+    except OSError:
+        pass
+
+# ctranslate2 (CUDA) precisa das libs da NVIDIA no LD_LIBRARY_PATH, e isso só vale antes
+# do processo subir: o script se reexecuta UMA vez com o ambiente correto.
+_SITE = _VENV_PY.parent.parent / "lib"
+if not os.environ.get("DITADO_CUDA_ENV") and _SITE.is_dir():
+    _libs = [p for p in _SITE.glob("python*/site-packages/nvidia/*/lib") if p.is_dir()]
+    if _libs:
+        os.environ["DITADO_CUDA_ENV"] = "1"
+        os.environ["LD_LIBRARY_PATH"] = ":".join(
+            [str(p) for p in _libs] + ([os.environ["LD_LIBRARY_PATH"]]
+                                       if os.environ.get("LD_LIBRARY_PATH") else []))
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+
+DEFAULTS = {
+    "model": "small",
+    "device": "cpu",
+    "compute_type": "int8",
+    "language": "pt",
+    "sample_rate": 16000,
+    "source": "",
+    "mode": "paste",           # paste = clipboard + Ctrl+V | type = digitacao por teclado (ASCII)
+    "append_space": True,
+    "notify": True,
+    "beep": False,
+    "min_seconds": 0.35,
+    "beam_size": 5,
+    "initial_prompt": "Ditado em portugues do Brasil, com acentuacao e pontuacao normais.",
+    "replacements": {},        # {"palavra dita": "texto final"}
+}
+
+DEFAULT_ACCEL = "<Control><Alt>d"
+
+
+# ---------------------------------------------------------------- utilidades
+def load_conf() -> dict:
+    conf = dict(DEFAULTS)
+    if CONF_PATH.exists():
+        try:
+            import tomllib
+
+            with CONF_PATH.open("rb") as fh:
+                conf.update(tomllib.load(fh))
+        except Exception as exc:  # config quebrada nao pode derrubar o ditado
+            print(f"aviso: config invalida ({exc}); usando padroes", file=sys.stderr)
+    return conf
+
+
+def notify(msg: str, urgent: bool = False) -> None:
+    conf = load_conf()
+    if not conf.get("notify", True):
+        return
+    args = ["notify-send", "-a", "ditado", "-t", "1600"]
+    if urgent:
+        args += ["-u", "critical"]
+    try:
+        subprocess.run(args + ["Ditado", msg], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        pass
+
+
+def beep() -> None:
+    if not load_conf().get("beep", False):
+        return
+    snd = "/usr/share/sounds/freedesktop/stereo/bell.oga"
+    if pathlib.Path(snd).exists():
+        subprocess.run(["paplay", snd], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def paths() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    STATE.mkdir(parents=True, exist_ok=True)
+    return STATE / "rec.raw", STATE / "rec.pid", STATE / "lock"
+
+
+def rec_pid() -> int | None:
+    _, pidfile, _ = paths()
+    try:
+        pid = int(pidfile.read_text().strip())
+    except Exception:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        pidfile.unlink(missing_ok=True)
+        return None
+    return pid
+
+
+# ------------------------------------------------------------------ gravacao
+def start() -> int:
+    conf = load_conf()
+    raw, pidfile, _ = paths()
+    if rec_pid():
+        notify("já está gravando")
+        return 0
+
+    pw = shutil.which("pw-record") or shutil.which("parecord")
+    if not pw:
+        notify("pw-record não encontrado (instale pipewire-bin)", urgent=True)
+        return 1
+
+    raw.unlink(missing_ok=True)
+    if pw.endswith("pw-record"):
+        # --raw saiu no pipewire 1.2; nos antigos é ele que desliga o cabeçalho
+        has_raw = "--raw" in subprocess.run([pw, "--help"], capture_output=True,
+                                            text=True).stdout
+        cmd = [pw]
+        if has_raw:
+            cmd.append("--raw")
+        cmd += ["--rate", str(conf["sample_rate"]), "--channels", "1", "--format", "s16"]
+        if conf.get("source"):
+            cmd += ["--target", str(conf["source"])]
+        cmd.append(str(raw))
+    else:
+        cmd = [pw, "-d", str(conf.get("source") or ""), "--rate", str(conf["sample_rate"]),
+               "--channels", "1", "--format=s16le", "--file-format=raw", str(raw)]
+
+    log = open(STATE / "record.log", "wb")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+    pidfile.write_text(str(proc.pid))
+    time.sleep(0.45)
+    if proc.poll() is not None:
+        tail = (STATE / "record.log").read_text(errors="replace")[-300:]
+        pidfile.unlink(missing_ok=True)
+        notify(f"falha ao gravar: {tail.strip()[:160]}", urgent=True)
+        return 1
+    beep()
+    notify("🎙 gravando — acione de novo para colar")
+    return 0
+
+
+def stop_recording() -> pathlib.Path | None:
+    raw, pidfile, _ = paths()
+    pid = rec_pid()
+    if not pid:
+        return None
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            break
+        for _ in range(30):
+            if not rec_pid():
+                break
+            time.sleep(0.05)
+        if not rec_pid():
+            break
+    if rec_pid():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    pidfile.unlink(missing_ok=True)
+    return raw if raw.exists() else None
+
+
+# -------------------------------------------------------------- transcricao
+def raw_to_wav(raw: pathlib.Path, rate: int) -> pathlib.Path:
+    wav = raw.with_suffix(".wav")
+    data = raw.read_bytes()
+    with wave.open(str(wav), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(data)
+    return wav
+
+
+def read_wav_float32(wav: pathlib.Path):
+    """Le WAV PCM16 e devolve float32 mono em [-1, 1] (evita o decoder do PyAV)."""
+    import numpy as np
+
+    with wave.open(str(wav), "rb") as fh:
+        channels = fh.getnchannels()
+        frames = fh.readframes(fh.getnframes())
+    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    return audio
+
+
+def transcribe(wav: pathlib.Path) -> str:
+    conf = load_conf()
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel(conf["model"], device=conf["device"],
+                          compute_type=conf["compute_type"])
+    source = read_wav_float32(wav) if wav.suffix.lower() == ".wav" else str(wav)
+    segments, _info = model.transcribe(
+        source,
+        language=conf["language"] or None,
+        beam_size=int(conf["beam_size"]),
+        vad_filter=True,
+        condition_on_previous_text=False,
+        initial_prompt=conf["initial_prompt"] or None,
+    )
+    text = " ".join(seg.text.strip() for seg in segments if seg.text.strip())
+    for src, dst in (conf.get("replacements") or {}).items():
+        text = text.replace(src, dst)
+    text = " ".join(text.split())
+    return add_punctuation(text, conf)
+
+
+def add_punctuation(text: str, conf: dict) -> str:
+    """Põe pontuação final que falante não dita e espaço no fim.
+
+    Só decide por evidência textual (imperativo no início = pedido), não adivinha o resto.
+    """
+    if not text:
+        return text
+    if conf.get("auto_punctuation", True):
+        first = text.split()[0].lower().strip(",.:;!?")
+        if first in REQUESTS and text[-1] not in ".!?":
+            text = text[0].upper() + text[1:] + "?"
+        elif text[0].islower():
+            text = text[0].upper() + text[1:]
+        if text[-1] not in ".!?":  # frase declarativa longa
+            text += "."
+    if conf.get("append_space", True):
+        text += " "
+    return text
+
+
+REQUESTS = {
+    "pega", "pegue", "manda", "mande", "faz", "faça", "abre", "abra", "coloca", "ponha",
+    "liga", "chama", "me", "pode", "você", "voce", "como", "quando", "onde", "qual",
+    "quais", "porque", "por", "quem", "será", "sera", "tem", "dá", "da", "consegue",
+}
+
+
+# ------------------------------------------------------------------- colagem
+def ydo(*args: str) -> None:
+    subprocess.run(["ydotool", *args], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def deliver(text: str) -> None:
+    if not text:
+        return
+    conf = load_conf()
+    if conf.get("mode") == "type":
+        ydo("type", text)
+        return
+
+    have_wl = shutil.which("wl-copy") and shutil.which("wl-paste")
+    if not have_wl:
+        ydo("type", text)
+        return
+
+    backup = STATE / "clipboard.bak"
+    had_prev = False
+    prev = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, check=False)
+    if prev.returncode == 0 and prev.stdout:
+        backup.write_bytes(prev.stdout)
+        had_prev = True
+
+    subprocess.run(["wl-copy", "--", text], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.12)
+
+    if press_ctrl_v():
+        notify("colado no campo ativo")
+        time.sleep(0.45)
+        if had_prev:
+            subprocess.run(["wl-copy", "--", backup.read_bytes().decode("utf-8", "replace")],
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        backup.unlink(missing_ok=True)
+        return
+
+    notify("não consegui colar sozinho — o texto está no clipboard (Ctrl+V)", urgent=True)
+
+
+# Ctrl+V sem ydotool: escreve direto no /dev/uinput (uma tecla, sem daemon)
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_CREATE, UI_DEV_DESTROY = (
+    0x40045564, 0x40045565, 0x5501, 0x5502)
+EV_SYN, EV_KEY = 0, 1
+KEY_LEFTCTRL, KEY_V, KEY_LEFTSHIFT = 29, 47, 42
+
+
+def press_ctrl_v() -> bool:
+    """Injeta Ctrl+V sem ydotool. Prefere o binário `tapkeys` (ui_setup por struct),
+    porque o kernel recusa uinput_setup quando o struct é montado no Python via libc."""
+    helper = HOME / ".local" / "share" / "ditado" / "tapkeys"
+    if helper.exists():
+        try:
+            r = subprocess.run([str(helper), "29:1", "47:1", "47:0", "29:0"],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                return True
+            print(f"tapkeys falhou: {r.stderr.strip()}", file=sys.stderr)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"tapkeys: {exc}", file=sys.stderr)
+    return _press_via_uinput_py()
+
+
+def _press_via_uinput_py() -> bool:
+    try:
+        import ctypes
+        import struct
+
+        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        print(f"uinput indisponível: {exc}", file=sys.stderr)
+        return False
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        for req, arg in ((UI_SET_EVBIT, EV_KEY), (UI_SET_KEYBIT, KEY_LEFTCTRL),
+                         (UI_SET_KEYBIT, KEY_V), (UI_SET_KEYBIT, KEY_LEFTSHIFT)):
+            if libc.ioctl(fd, ctypes.c_ulong(req), ctypes.c_ulong(arg)) < 0:
+                print(f"ioctl {req:#x} falhou", file=sys.stderr)
+                return False
+        name = b"ditado"
+        # struct uinput_setup: name[80], input_id{2+2+2+2}, ff_effects_max
+        setup = struct.pack("80sHHHHi", name, 0x03, 0x1, 0x1, 0x1, 0)
+        if libc.write(fd, ctypes.c_char_p(setup), len(setup)) < 0:
+            return False
+        if libc.ioctl(fd, ctypes.c_ulong(UI_DEV_CREATE), ctypes.c_ulong(0)) < 0:
+            return False
+        time.sleep(0.25)          # libinput precisa ver o device antes do evento
+        now = int(time.time())
+        for etype, code, value in ((EV_KEY, KEY_LEFTCTRL, 1), (EV_KEY, KEY_V, 1),
+                                   (EV_KEY, KEY_V, 0), (EV_KEY, KEY_LEFTCTRL, 0)):
+            ev = struct.pack("qqHHi", now, 0, etype, code, value)
+            libc.write(fd, ctypes.c_char_p(ev), len(ev))
+            libc.write(fd, ctypes.c_char_p(struct.pack("qqHHi", now, 0, EV_SYN, 0, 0)), 24)
+            time.sleep(0.02)
+        time.sleep(0.05)
+        libc.ioctl(fd, ctypes.c_ulong(UI_DEV_DESTROY), ctypes.c_ulong(0))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"falha ao injetar Ctrl+V: {exc}", file=sys.stderr)
+        return False
+    finally:
+        os.close(fd)
+
+
+# ------------------------------------------------------------------ comandos
+def toggle() -> int:
+    raw, _, lockfile = paths()
+    lock = open(lockfile, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0  # outra acao em curso; ignora o clique repetido
+
+    if rec_pid():
+        conf = load_conf()
+        path = stop_recording()
+        if not path:
+            notify("nada foi gravado", urgent=True)
+            return 1
+        seconds = path.stat().st_size / (2 * conf["sample_rate"])
+        if seconds < float(conf["min_seconds"]):
+            notify(f"gravação curta demais ({seconds:.1f}s)")
+            return 0
+        notify(f"transcrevendo {seconds:.0f}s…")
+        wav = raw_to_wav(path, int(conf["sample_rate"]))
+        try:
+            text = transcribe(wav)
+        except Exception as exc:
+            notify(f"erro na transcrição: {exc}", urgent=True)
+            print(f"erro na transcrição: {exc}", file=sys.stderr)
+            return 1
+        if not text.strip():
+            notify("não entendi nada")
+            return 0
+        beep()
+        deliver(text)
+        return 0
+    return start()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="ditado", add_help=True)
+    ap.add_argument("cmd", nargs="?", default="toggle",
+                    choices=["toggle", "start", "stop", "cancel", "status", "text", "hotkey",
+                             "doctor", "double-ctrl"])
+    ap.add_argument("arg", nargs="?")
+    a = ap.parse_args()
+
+    if a.cmd == "doctor":
+        return doctor()
+    if a.cmd == "double-ctrl":
+        return double_ctrl_listen(float(a.arg or 400))
+    if a.cmd == "start":
+        return start()
+    if a.cmd in ("stop", "toggle"):
+        return toggle()
+    if a.cmd == "cancel":
+        stop_recording()
+        notify("ditado cancelado")
+        return 0
+    if a.cmd == "status":
+        pid = rec_pid()
+        print("gravando" if pid else "parado")
+        return 0
+    if a.cmd == "text":
+        if not a.arg:
+            print("uso: ditado text ARQUIVO.wav", file=sys.stderr)
+            return 2
+        conf = load_conf()
+        wav = pathlib.Path(a.arg)
+        if wav.suffix.lower() == ".raw":
+            wav = raw_to_wav(wav, int(conf["sample_rate"]))
+        print(transcribe(wav))
+        return 0
+    if a.cmd == "hotkey":
+        if (a.arg or "").lstrip("-") == "double-ctrl":
+            return install_double_ctrl()
+        return install_hotkey(a.arg or DEFAULT_ACCEL)
+    return 0
+
+
+# ------------------------------------------------- atalho "duas vezes Ctrl"
+# O GNOME não sabe expressar "Ctrl apertado duas vezes" como atalho, então um
+# serviço do usuário lê /dev/input/event* e dispara `ditado toggle` no duplo Ctrl.
+def double_ctrl_listen(window_ms: float = 400.0) -> int:
+    import select
+    import struct
+    import time
+
+    EV_KEY = 0x01
+    CTRL = {29, 97}          # KEY_LEFTCTRL, KEY_RIGHTCTRL
+
+    def keyboards() -> list[str]:
+        """Teclados físicos em /dev/input/event* (exclui os nós de uinput do ydotoold)."""
+        hits = []
+        try:
+            blocks = pathlib.Path("/proc/bus/input/devices").read_text().split("\n\n")
+        except OSError:
+            return hits
+        for block in blocks:
+            if "kbd" not in block:
+                continue
+            name = ""
+            node = None
+            for line in block.splitlines():
+                if line.startswith("N: Name="):
+                    name = line.split("=", 1)[1].strip().strip('"')
+                if line.startswith("H: Handlers="):
+                    for tok in line.split("=", 1)[1].split():
+                        if tok.startswith("event"):
+                            node = "/dev/input/" + tok
+            if not node or name.lower().startswith(("ydotool", "virtual")):
+                continue
+            hits.append(node)
+        return hits
+
+    fds: dict[int, str] = {}
+    for node in keyboards():
+        try:
+            fds[os.open(node, os.O_RDONLY | os.O_NONBLOCK)] = node
+        except OSError as exc:
+            print(f"ignorando {node}: {exc}", file=sys.stderr)
+    if not fds:
+        print("nenhum teclado encontrado em /dev/input", file=sys.stderr)
+        return 1
+
+    exe = str(HOME / ".local" / "bin" / "ditado")
+    print(f"ouvindo {list(fds.values())} (duplo Ctrl ATIVA, Ctrl DESATIVA)", flush=True)
+    last_tap = 0.0
+    ctrl_down = False
+    combo_used = False
+    active = False          # se o ditado está gravando/streaming
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: sys.exit(0))
+    if os.environ.get("DITADO_DEBUG"):
+        print(f"DEBUG teclados={fds}", flush=True)
+    while True:
+        ready, _, _ = select.select(list(fds), [], [], 1.0)
+        for fd in ready:
+            try:
+                data = os.read(fd, 24 * 64)
+            except OSError:
+                continue
+            for off in range(0, len(data) - 23, 24):
+                _s, _us, etype, code, value = struct.unpack("<qqHHi", data[off:off + 24])
+                if os.environ.get("DITADO_DEBUG") and etype == EV_KEY:
+                    print(f"DEBUG {fds.get(fd)} key code={code} value={value} active={active}", flush=True)
+                if etype != EV_KEY:
+                    continue
+                if code in CTRL:
+                    if value == 1:            # pressionou
+                        ctrl_down, combo_used = True, False
+                    elif value == 0 and ctrl_down:   # soltou
+                        ctrl_down = False
+                        if combo_used:       # foi atalho (Ctrl+C...), não conta
+                            continue
+                        now = time.monotonic()
+                        if active:
+                            # Ctrl simples para DESATIVAR
+                            active = False
+                            last_tap = 0.0
+                            subprocess.Popen([exe, "stop"], start_new_session=True)
+                        else:
+                            # verifica duplo Ctrl para ATIVAR
+                            if (now - last_tap) * 1000.0 <= window_ms:
+                                last_tap = 0.0
+                                active = True
+                                subprocess.Popen([exe, "start"], start_new_session=True)
+                            else:
+                                last_tap = now
+                elif ctrl_down:
+                    combo_used = True
+    return 0
+
+
+DC_UNIT = "ditado-double-ctrl"
+
+DC_UDEV = (
+    "# Ditado: o serviço lê o teclado físico e cria device de teclado no /dev/uinput.\n"
+    "KERNEL==\"event[0-9]*\", SUBSYSTEM==\"input\", ENV{ID_INPUT_KEYBOARD}==\"1\", "
+    "TAG+=\"uaccess\"\n"
+    'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", TAG+="uaccess"\n'
+)
+
+
+def install_double_ctrl(window_ms: int = 400) -> int:
+    """Cria o serviço do usuário do duplo Ctrl e remove o atalho do gsettings."""
+    unit_dir = HOME / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    (unit_dir / f"{DC_UNIT}.service").write_text(
+        "[Unit]\n"
+        "Description=Ditado: atalho de duplo Ctrl (Ctrl Ctrl)\n"
+        "After=graphical-session.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={HOME}/.local/bin/ditado double-ctrl {window_ms}\n"
+        "Restart=always\n"
+        "RestartSec=2\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+    # ACL de logind nos teclados e no uinput (sem isso o serviço não abre /dev/input)
+    rule = pathlib.Path(f"/etc/udev/rules.d/99-{DC_UNIT}.rules")
+    try:
+        if not rule.exists() or rule.read_text() != DC_UDEV:
+            subprocess.run(["sudo", "-n", "tee", str(rule)], input=DC_UDEV, text=True,
+                           stdout=subprocess.DEVNULL, check=True)
+            subprocess.run(["sudo", "-n", "udevadm", "control", "--reload"], check=True)
+            for dev in list(pathlib.Path("/dev/input").glob("event*")):
+                subprocess.run(["sudo", "-n", "udevadm", "trigger", "--action=change",
+                                str(dev)], check=False, capture_output=True)
+            subprocess.run(["sudo", "-n", "udevadm", "trigger", "--action=change",
+                            "/dev/uinput"], check=False)
+            print(f"regra udev instalada: {rule}")
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        print(f"aviso: não consegui instalar {rule} ({exc}); "
+              "sem ela o serviço precisa do grupo input e de novo login", file=sys.stderr)
+
+    # remove atalho do GNOME, se existir (para não duplicar o gatilho)
+    cur = subprocess.run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys",
+                          "custom-keybindings"], capture_output=True, text=True)
+    raw = cur.stdout.strip()
+    if "ditado" in raw:
+        raw = raw[3:] if raw.startswith("@as") else raw
+        lista = [x.strip().strip("'\"") for x in raw.strip("[]").split(",") if x.strip()]
+        lista = [x for x in lista if not x.rstrip("/").endswith("/ditado")]
+        novo = "[" + ", ".join(f"'{x}'" for x in lista) + "]"
+        subprocess.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys",
+                        "custom-keybindings", novo], check=False)
+
+    for cmd in (["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", "--now", DC_UNIT]):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"falhou: {' '.join(cmd)} — {r.stderr.strip()}", file=sys.stderr)
+            return 1
+    print(f"duplo Ctrl ativado (serviço {DC_UNIT}, janela {window_ms} ms)")
+    return 0
+
+
+def doctor() -> int:
+    """Diagnostico do ambiente (roda dentro da sessao grafica)."""
+    import grp
+
+    conf = load_conf()
+    ok = True
+
+    def line(label: str, good: bool, detail: str = "") -> None:
+        nonlocal ok
+        ok = ok and good
+        print(f"{'OK  ' if good else 'FALHA'} {label}{(' — ' + detail) if detail else ''}")
+
+    line("pw-record", bool(shutil.which("pw-record")), shutil.which("pw-record") or "")
+    line("pipewire rodando", subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "pipewire"],
+                                            capture_output=True).returncode == 0)
+    line("notify-send", bool(shutil.which("notify-send")))
+    line("wl-copy / wl-paste", bool(shutil.which("wl-copy") and shutil.which("wl-paste")))
+    line("ydotool (opcional)", True, shutil.which("ydotool") or "não instalado — não é necessário")
+    try:
+        fd = os.open("/dev/uinput", os.O_WRONLY)
+        os.close(fd)
+        line("colagem (Ctrl+V via /dev/uinput)", True)
+    except OSError as exc:
+        line("colagem (Ctrl+V via /dev/uinput)", False, str(exc))
+    try:
+        in_input = "input" in [g.gr_name for g in grp.getgrall() if os.getlogin() in g.gr_mem] or \
+                   os.getgid() in (grp.getgrnam("input").gr_gid,) or \
+                   grp.getgrnam("input").gr_gid in os.getgroups()
+    except Exception:
+        in_input = False
+    line("grupo input", True, "não necessário — o logind já dá ACL ao dono da sessão")
+
+    try:
+        import faster_whisper  # noqa: F401
+        line("faster-whisper", True, faster_whisper.__version__)
+    except Exception as exc:
+        line("faster-whisper", False, str(exc))
+
+    model = pathlib.Path.home() / ".cache" / "huggingface" / "hub"
+    have = any(model.glob(f"models--*--faster-whisper-{conf['model']}*"))
+    line(f"modelo '{conf['model']}' em cache", have, "baixa no primeiro uso" if not have else "")
+    line("config", CONF_PATH.exists(), str(CONF_PATH))
+
+    # teste rapido de captura (mesmo comando do `ditado start`)
+    tmp = STATE / "doctor.raw"
+    tmp.unlink(missing_ok=True)
+    pw = shutil.which("pw-record")
+    if pw:
+        has_raw = "--raw" in subprocess.run([pw, "--help"], capture_output=True,
+                                            text=True).stdout
+        cmd = [pw] + (["--raw"] if has_raw else [])
+        cmd += ["--rate", str(conf["sample_rate"]), "--channels", "1", "--format", "s16"]
+        if conf.get("source"):
+            cmd += ["--target", str(conf["source"])]
+        cmd.append(str(tmp))
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=0.9)
+        except subprocess.TimeoutExpired:
+            pass
+    bytes_ = tmp.stat().st_size if tmp.exists() else 0
+    tmp.unlink(missing_ok=True)
+    line("captura de áudio", bytes_ > 4000, f"{bytes_} bytes em ~0.9s")
+
+    b = subprocess.run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys",
+                        "custom-keybindings"], capture_output=True, text=True).stdout.strip()
+    dc = subprocess.run(["systemctl", "--user", "is-active", DC_UNIT],
+                        capture_output=True, text=True).stdout.strip()
+    line("atalho (duplo Ctrl ou gsettings)", dc == "active" or "ditado" in b,
+         f"serviço={dc} gsettings={b[:60]}")
+
+    print("\nTudo certo." if ok else "\nHá itens para corrigir (veja FALHA acima).")
+    return 0 if ok else 1
+
+
+def install_hotkey(accel: str) -> int:
+    """Cria/atualiza o atalho do GNOME sem mexer nos atalhos existentes."""
+    base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+    key = "/org/gnome/settings-daemon/plugins/media-keys/"
+    entry = f"{base}/ditado/"
+    exe = str(HOME / ".local" / "bin" / "ditado")
+
+    cur = subprocess.run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys",
+                          "custom-keybindings"], capture_output=True, text=True)
+    raw = cur.stdout.strip()
+    lista = []
+    if raw.startswith("@as"):
+        raw = raw[3:].strip()
+    if raw and raw != "[]":
+        lista = [x.strip().strip("'\"") for x in raw.strip("[]").split(",") if x.strip()]
+    if entry not in lista:
+        lista.append(entry)
+    novo = "[" + ", ".join(f"'{x}'" for x in lista) + "]"
+
+    subprocess.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys",
+                    "custom-keybindings", novo], check=False)
+    subprocess.run(["gsettings", "set", f"{key}custom-keybindings:{entry}", "name", "Ditado"],
+                   check=False)
+    subprocess.run(["gsettings", "set", f"{key}custom-keybindings:{entry}", "command",
+                    f"{exe} toggle"], check=False)
+    r = subprocess.run(["gsettings", "set", f"{key}custom-keybindings:{entry}", "binding", accel])
+    if r.returncode != 0:
+        print("falhou ao gravar o atalho", file=sys.stderr)
+        return 1
+    print(f"atalho do ditado: {accel}  ->  {exe} toggle")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

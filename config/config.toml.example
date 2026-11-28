@@ -1,0 +1,25 @@
+# Configuração do ditado (Blue) — ~/.config/ditado/config.toml
+# Tudo local: áudio não sai da máquina (faster-whisper + modelo baixado).
+
+model = "medium"         # tiny | base | small | medium | large-v3-turbo (medium = precisa; RTX 4070 roda em ~0,7s p/ 11s de áudio)
+device = "cuda"
+compute_type = "float16"
+language = "pt"
+sample_rate = 16000
+source = ""              # nome do microfone pw-record --target; vazio = padrão do sistema
+
+# paste = cola via clipboard + Ctrl+V (lida com acentos; funciona em navegador, editor, etc.)
+# type  = digita tecla por tecla (não acentua; útil em campos exóticos)
+mode = "paste"
+append_space = true      # põe um espaço no fim, para continuar falando
+auto_punctuation = true  # maiúscula inicial e ponto final que o falante não dita
+notify = true            # notificações de "gravando" / "transcrevendo"
+beep = false             # bipe curto ao iniciar/encerrar
+min_seconds = 0.35
+beam_size = 5
+
+initial_prompt = "Ditado em português do Brasil, com acentuação e pontuação normais."
+
+[replacements]
+# falado = "como deve sair no texto"
+# "ponto" = "."
