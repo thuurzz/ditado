@@ -1,0 +1,8 @@
+#!/bin/bash
+set -e
+
+# Para o serviço se estiver rodando
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop ditado-double-ctrl 2>/dev/null || true
+    systemctl --user disable ditado-double-ctrl 2>/dev/null || true
+fi

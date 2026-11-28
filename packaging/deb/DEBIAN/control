@@ -1,0 +1,11 @@
+Package: ditado
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: python3, python3-venv, python3-pip, gcc, make, wl-clipboard, libnotify-bin, pipewire, libappindicator3-1
+Recommends: nvidia-driver-535 | nvidia-driver-470
+Maintainer: Arthur Vinicius <av.puunk@gmail.com>
+Description: Ditado por voz estilo macOS no Ubuntu/GNOME Wayland
+ Transcreve sua fala em texto e cola no campo de texto ativo,
+ 100% local com faster-whisper. Ativação por duplo Ctrl.

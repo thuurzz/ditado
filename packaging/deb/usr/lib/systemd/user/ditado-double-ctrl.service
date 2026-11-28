@@ -1,0 +1,12 @@
+[Unit]
+Description=Ditado — ditado por voz (listener de duplo Ctrl)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ditado double-ctrl 400
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

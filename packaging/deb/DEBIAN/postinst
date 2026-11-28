@@ -1,0 +1,23 @@
+#!/bin/bash
+set -e
+
+DITADO_DIR="/usr/share/ditado"
+
+echo "[*] Configurando ditado..."
+
+# Compila tapkeys
+if [[ -f "${DITADO_DIR}/src/tapkeys.c" ]]; then
+    echo "[*] Compilando tapkeys..."
+    gcc -O2 -o "${DITADO_DIR}/tapkeys" "${DITADO_DIR}/src/tapkeys.c" || echo "[!] Falha ao compilar tapkeys (continuando)"
+fi
+
+# Config de usuário (será criada no primeiro uso)
+# O venv Python é criado pelo ditado na primeira execução
+
+# Recarrega systemd
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+fi
+
+echo "[*] Ditado instalado."
+echo "    Execute 'ditado doctor' para verificar a instalação."
