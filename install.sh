@@ -80,7 +80,7 @@ fi
 # 3. Diretórios
 # ============================================================
 log_info "Criando diretórios..."
-mkdir -p "${BIN_DIR}" "${SHARE_DIR}" "${CONFIG_DIR}" "${STATE_DIR}"
+mkdir -p "${BIN_DIR}" "${SHARE_DIR}" "${SHARE_DIR}/src" "${CONFIG_DIR}" "${STATE_DIR}"
 
 # ============================================================
 # 4. Copia arquivos
